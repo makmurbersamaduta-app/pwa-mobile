@@ -1,14 +1,12 @@
 // ===================================================
-// karyawan-pengganti.js  (versi 2)
+// karyawan-pengganti.js  (versi 3)
 // PWA - halaman "Karyawan Pengganti": supervisor menugaskan karyawan menggantikan karyawan
-// yang absen (Pengganti) atau sebagai tenaga Casual. Mengisi hrd.karyawan_pengganti dan:
-//   Karyawan Reliver -> jadwal_assignments (jadwal kerja)
-//   Karyawan Reguler -> lembur_assignments (lembur, isian sama seperti Pengajuan Lembur)
-// Pilihan Reliver / Reguler hanya menentukan tujuan simpan; tidak disimpan sebagai kolom.
-// Baca/tulis HANYA lewat fungsi database hrd.pengganti_* (lihat pengganti.sql).
-// Semua aturan (siapa boleh, filter karyawan, edit terkunci, penonaktifan data lama)
-// ada di database; file ini hanya menampilkan dan mengirim isian.
-// WAJIB: jalankan pengganti.sql (versi 2) di Supabase terlebih dulu.
+// yang absen (Pengganti) atau sebagai tenaga Casual. Data disimpan di hrd.karyawan_pengganti
+// (berdiri sendiri, tidak terhubung ke lembur). HANYA karyawan bertugas berstatus "Reliver"
+// yang juga dibuatkan jadwal di jadwal_assignments; status lain hanya dicatat.
+// Baca/tulis HANYA lewat fungsi database hrd.pengganti_* (lihat pengganti_lembur_v3.sql).
+// Semua aturan ada di database; file ini hanya menampilkan dan mengirim isian.
+// WAJIB: jalankan pengganti_lembur_v3.sql di Supabase terlebih dulu.
 // ===================================================
 
 // ===================================================
@@ -18,15 +16,6 @@ let supabaseClient = window.supabaseClient;
 
 const SESSION_KEY = "pwa_mobile_session";   // key sesi login PWA (JSON)
 const PAGE_SIZE = 30;                       // jumlah kartu per pemuatan
-const BUCKET = "hrd";                       // bucket lampiran lembur
-const MAX_FILE_BYTES = 10 * 1024 * 1024;    // batas ukuran foto asli: 10 MB
-const IMG_MAX_SIDE = 1600;                  // sisi terpanjang foto setelah dikecilkan (piksel)
-const IMG_QUALITY = 0.75;                   // kualitas JPEG (0-1)
-const KET_MAX = 200;                        // batas karakter Keterangan
-const OT_MAX_MENIT = 12 * 60;               // durasi lembur maksimum per sisi
-const BREAK_MAX_MENIT = 3 * 60;             // durasi istirahat maksimum per sisi
-const ROW_H = 44;                           // tinggi baris roda jam (harus sama dengan CSS .kp-wheel-item)
-const FILE_HINT = "Foto, maksimal 10 MB. Foto dikecilkan otomatis sebelum diunggah.";
 
 // ===================================================
 // KELOMPOK 2: STATE (DATA SEMENTARA DI MEMORI)
@@ -36,9 +25,9 @@ const S = {
     rows: [], offset: 0, hasMore: false, loading: false, listReq: 0,
     mode: null,                 // "add" | "view" | "edit"
     cur: null,                  // data kartu yang dibuka (dari pengganti_ambil)
-    cara: "reliver",            // "reliver" | "reguler" (hanya tampilan; tidak disimpan)
     saving: false,
     shiftReq: 0,                // penanda pengisian otomatis shift terbaru
+    areaReq: 0,                 // penanda pemuatan Area (Casual) terbaru
     cache: {},                  // daftar yang dimuat sekali: shift, mitra, karyawan
     combos: {}                  // id dropdown cari -> { items, loading, need }
 };
@@ -66,7 +55,6 @@ function parseYmd(s) { const [y, m, d] = String(s).slice(0, 10).split("-").map(N
 function fmtTglLengkap(s) { const d = parseYmd(s); return `${pad(d.getDate())} ${BULAN[d.getMonth()]} ${d.getFullYear()}`; }
 function fmtTglPanjang(s) { const d = parseYmd(s); return `${HARI[d.getDay()]}, ${pad(d.getDate())} ${BULAN[d.getMonth()]} ${d.getFullYear()}`; }
 function todayLocal() { const t = new Date(); return ymd(t.getFullYear(), t.getMonth(), t.getDate()); }
-function toMenit(hhmm) { const [h, m] = String(hhmm || "00:00").split(":").map(Number); return h * 60 + m; }
 
 let toastTimer = null;
 function showToast(text) {
@@ -157,10 +145,6 @@ function setupEvents() {
     $("kpBtnSimpan").addEventListener("click", save);
     $("fTipe").addEventListener("change", onTipeChange);
     $("fMitra").addEventListener("change", onMitraChange);
-    $("segCara").addEventListener("click", (e) => {
-        const b = e.target.closest("[data-cara]");
-        if (b && b.dataset.cara !== S.cara) { setCara(b.dataset.cara); resetBertugas(); }
-    });
 
     // Satu pendengar untuk semua isian di dalam form
     const body = $("kpBody");
@@ -168,28 +152,13 @@ function setupEvents() {
         const item = e.target.closest(".kp-combo-item");
         if (item) { pickComboItem(item); return; }
         if (!e.target.closest(".kp-combo")) closeCombos();
-        const add = e.target.closest("[data-attach-add]");
-        if (add) { $(add.dataset.attachAdd).click(); return; }
-        const del = e.target.closest("[data-attach-del]");
-        if (del) { $(del.dataset.attachDel).value = ""; renderAttach(del.dataset.attachDel); return; }
         const tap = e.target.closest(".kp-tap");
         if (!tap) return;
         if (tap.id === "tapTgl") pickTanggal();
         else if (tap.dataset.combo) toggleCombo(tap.dataset.combo);
-        else if (tap.dataset.dur) pickDuration(tap.dataset.dur, tap.dataset.title);
     });
     body.addEventListener("input", (e) => {
         if (e.target.classList.contains("kp-combo-search")) renderComboList(e.target.dataset.combo);
-        if (e.target.id === "fKet") $("fKetCnt").textContent = `${e.target.value.length}/${KET_MAX}`;
-    });
-    body.addEventListener("change", (e) => {
-        if (e.target.type !== "file") return;
-        const f = e.target.files[0];
-        if (f && f.size > MAX_FILE_BYTES) {
-            e.target.value = "";
-            setMsg(`File terlalu besar (maksimal ${MAX_FILE_BYTES / 1024 / 1024} MB).`, "danger");
-        } else if (f) setMsg("");
-        renderAttach(e.target.id);
     });
 
     // Daftar: kartu dan "muat lebih banyak"
@@ -215,19 +184,13 @@ function setupEvents() {
         if (btn && !btn.disabled) { dp.sel = btn.dataset.d; renderDateCal(); }
     });
 
-    // Pemilih durasi (roda jam)
-    $("kpTimeOk").addEventListener("click", () => finishTime(`${pad(wheelIndex($("kpWheelH")))}:${pad(wheelIndex($("kpWheelM")))}`));
-    $("kpTimeX").addEventListener("click", () => finishTime(null));
-    $("kpTime").addEventListener("click", (e) => { if (e.target === $("kpTime")) finishTime(null); });
 }
 
 // ===================================================
 // KELOMPOK 5: DAFTAR KARTU
 // Fungsi: kartu dikelompokkan per tanggal tugas, tanggal terbaru di atas (urutan dari
-// database). Isi kartu: NIK dan nama karyawan bertugas, Area, kode shift, jam absen
-// (hanya bila sudah ada), serta penanda asal data: "Dari Pengganti" (dibuat di halaman
-// ini) atau "Dari Lembur" (dari Pengajuan Lembur). Baris tipe dan cara menunjukkan
-// Pengganti / Casual dan Reliver / Reguler.
+// database). Isi kartu: NIK dan nama karyawan bertugas + statusnya (PKWT / PKWTT / Reliver),
+// Area, kode shift, tipe tugas, siapa yang digantikan, dan jam absen (hanya bila sudah ada).
 // Dimuat bertahap, 30 per kali.
 // ===================================================
 async function loadList(reset) {
@@ -261,22 +224,20 @@ async function loadList(reset) {
 }
 
 function cardHtml(r) {
-    const asalTag = r.asal === "lembur"
-        ? `<span class="kp-tag lembur">Dari Lembur</span>`
-        : `<span class="kp-tag">Dari Pengganti</span>`;
-    const caraTxt = r.cara === "reliver" ? "Reliver" : (r.cara === "reguler" ? "Reguler (lembur)" : "");
+    const status = r.bertugas_status ? `<span class="kp-tag">${esc(r.bertugas_status)}</span>` : "";
     const jam = (r.jam_masuk || r.jam_pulang)
         ? `<div class="kp-card-meta"><i class="fa-regular fa-clock"></i> Absen: ${esc(r.jam_masuk || "-")} - ${esc(r.jam_pulang || "-")}</div>` : "";
     const menggantikan = r.tipe === "Pengganti" && r.absen_nama
         ? `<div class="kp-card-meta"><i class="fa-solid fa-user-minus"></i> Menggantikan: ${esc((r.absen_nik ? r.absen_nik + " - " : "") + r.absen_nama)}</div>` : "";
+    const jadwal = r.reliver ? " &bull; Masuk jadwal kerja" : "";
     return `
         <div class="kp-card" data-id="${esc(r.id)}">
             <div class="kp-card-top">
                 <div class="kp-card-title">${esc((r.bertugas_nik ? r.bertugas_nik + " - " : "") + (r.bertugas_nama || "-"))}</div>
-                ${asalTag}
+                ${status}
             </div>
             <div class="kp-card-meta"><i class="fa-solid fa-location-dot"></i> ${esc(r.area_nama || "-")}</div>
-            <div class="kp-card-meta"><i class="fa-solid fa-business-time"></i> Shift ${esc(r.kode_shift || "-")} &bull; ${esc(r.tipe || "")}${caraTxt ? " &bull; " + esc(caraTxt) : ""}</div>
+            <div class="kp-card-meta"><i class="fa-solid fa-business-time"></i> Shift ${esc(r.kode_shift || "-")} &bull; ${esc(r.tipe || "")}${jadwal}</div>
             ${menggantikan}
             ${jam}
         </div>`;
@@ -301,21 +262,20 @@ function renderList() {
 // KELOMPOK 6: MODAL - MODE & ISIAN
 // Fungsi: satu modal untuk tiga mode.
 //   add  : form kosong (Tanggal hari ini atau sesudahnya)
-//   view : isi kartu, hanya baca; tombol Edit muncul jika milik pengguna (atau role 1 / 2),
-//          dibuat di halaman ini, dan masih aktif
+//   view : isi kartu, hanya baca; tombol Edit muncul jika milik pengguna (atau role 1 / 2)
+//          dan masih aktif
 //   edit : isian terbuka. Jika karyawan bertugas SUDAH punya absensi pada tanggal itu,
 //          hanya Shift Kerja yang bisa diubah (sisanya terkunci).
-// Data dari Pengajuan Lembur hanya bisa dilihat; diubah lewat Pengajuan Lembur.
 // Isian khusus:
 //   Pengganti + Karyawan Absen dipilih  -> Shift Kerja terisi otomatis dari shift karyawan
 //       absen pada tanggal itu (jadwal atau pola); tetap bisa diganti lewat dropdown
-//   Karyawan Reliver                    -> disimpan ke jadwal
-//   Karyawan Reguler                    -> bagian "Lembur" muncul; disimpan ke lembur
+//   Karyawan Bertugas berstatus Reliver -> disimpan juga ke jadwal kerja; status lain hanya dicatat
+//   Casual: pilih Mitra dulu, daftar Area hanya berisi area milik Mitra itu
 // ===================================================
 function setEnabled(ids, on) {
     ids.forEach((id) => {
         const el = $(id);
-        if (el.classList.contains("kp-tap") || el.classList.contains("kp-seg")) el.classList.toggle("kp-off", !on);
+        if (el.classList.contains("kp-tap")) el.classList.toggle("kp-off", !on);
         else el.disabled = !on;
     });
 }
@@ -323,22 +283,18 @@ function setEnabled(ids, on) {
 function applyMode() {
     const add = S.mode === "add", view = S.mode === "view", edit = S.mode === "edit";
     const locked = !!(S.cur && S.cur.ada_absen);
-    const fromLembur = !!(S.cur && S.cur.asal === "lembur");
     $("kpTitle").textContent = add ? "Tambah Pengganti" : view ? "Detail Pengganti" : "Edit Pengganti";
 
     const allOn = add || (edit && !locked);
-    setEnabled(["tapTgl", "fTipe", "tapAbsen", "fMitra", "fArea", "segCara", "tapBertugas",
-                "tapObOt", "tapObBrk", "tapOaOt", "tapOaBrk", "fKet", "fFile"], allOn);
+    setEnabled(["tapTgl", "fTipe", "tapAbsen", "fMitra", "fArea", "tapBertugas"], allOn);
     setEnabled(["fShift"], add || edit);
-    document.querySelectorAll("#fFileBox .kp-attach-add, #fFileBox .kp-attach-del").forEach((el) => { el.hidden = !allOn; });
 
     $("kpBtnTutup").hidden = !view;
     $("kpBtnEdit").hidden = !(view && S.cur && S.cur.bisa_edit);
     $("kpBtnBatal").hidden = view;
     $("kpBtnSimpan").hidden = view;
 
-    if (fromLembur) setNote("Data ini berasal dari Pengajuan Lembur dan hanya bisa dilihat di sini.");
-    else if (locked && !add) setNote("Karyawan bertugas sudah memiliki absensi pada tanggal ini. Hanya Shift Kerja yang dapat diubah.");
+    if (locked && !add) setNote("Karyawan bertugas sudah memiliki absensi pada tanggal ini. Hanya Shift Kerja yang dapat diubah.");
     else setNote("");
 }
 
@@ -347,37 +303,38 @@ function onTipeChange() {
     $("wrapAbsen").hidden = tipe !== "Pengganti";
     $("wrapCasual").hidden = tipe !== "Casual";
     $("fShiftHint").textContent = "";
-    if (S.cara === "reguler") resetBertugas();          // daftar reguler bergantung pada cost center acuan
     if (tipe === "Pengganti") autofillShift();
 }
 
-function onMitraChange() {
-    if (S.cara === "reguler") resetBertugas();
+// Area (Casual) hanya yang ada di struktur Mitra yang dipilih
+function onMitraChange() { loadAreas($("fMitra").value, null); }
+
+async function loadAreas(cc, pilih) {
+    const sel = $("fArea");
+    const my = ++S.areaReq;
+    if (!cc) { sel.innerHTML = `<option value="">Pilih Mitra dulu</option>`; return; }
+    sel.innerHTML = `<option value="">Memuat...</option>`;
+    try {
+        const list = await cached("area_" + cc, "pengganti_daftar_area", { p_cc: Number(cc) });
+        if (my !== S.areaReq) return;
+        sel.innerHTML = list.length
+            ? `<option value="">Pilih Area</option>` + list.map(a => `<option value="${esc(a.id)}">${esc(a.nama)}</option>`).join("")
+            : `<option value="">Mitra ini belum punya area</option>`;
+        if (pilih) sel.value = String(pilih);
+    } catch (err) {
+        if (my !== S.areaReq) return;
+        sel.innerHTML = `<option value="">Gagal memuat Area</option>`;
+        setMsg("Gagal memuat daftar Area: " + err.message, "danger");
+    }
 }
 
-// Pilihan jenis karyawan bertugas. Hanya mengatur tampilan dan tujuan simpan.
-function setCara(cara) {
-    S.cara = cara;
-    document.querySelectorAll("#segCara [data-cara]").forEach((b) => b.classList.toggle("active", b.dataset.cara === cara));
-    $("wrapLembur").hidden = cara !== "reguler";
-    updateBertugasHint();
-}
-
-function updateBertugasHint() {
-    $("fBertugasHint").textContent = S.cara === "reliver"
-        ? "Karyawan Reliver di departemen Anda."
-        : "Karyawan aktif di departemen Anda dengan cost center yang berbeda dari karyawan absen / Mitra yang dipilih.";
-}
-
-// Mengosongkan pilihan Karyawan Bertugas (daftarnya berubah mengikuti pilihan lain)
-function resetBertugas() {
-    setTap("fBertugas", "", "");
-    delete S.combos.fBertugas;
-    closeCombos();
-}
-
-function resetDurasi() {
-    ["fObOt", "fObBrk", "fOaOt", "fOaBrk"].forEach((id) => setTap(id, "00:00", "00:00"));
+// Keterangan di bawah Karyawan Bertugas: status Reliver menentukan apakah jadwal kerja ikut dibuat
+function showBertugasHint(status) {
+    $("fBertugasHint").textContent = !status
+        ? "Semua karyawan aktif PKWT, PKWTT, dan Reliver."
+        : (status === "Reliver"
+            ? "Karyawan Reliver: jadwal kerja pada tanggal ini ikut dibuat."
+            : `Karyawan ${status}: hanya dicatat sebagai karyawan pengganti, jadwal kerja tidak diubah.`);
 }
 
 function resetForm() {
@@ -386,19 +343,13 @@ function resetForm() {
     setTap("fTgl", S.ctx.hari_ini, fmtTglLengkap(S.ctx.hari_ini));
     $("fTipe").value = "Pengganti";
     setTap("fAbsen", "", "");
-    $("fAbsen").dataset.cc = "";
     setTap("fBertugas", "", "");
-    delete S.combos.fBertugas;
+    $("fBertugas").dataset.status = "";
+    showBertugasHint("");
     $("fShift").value = "";
     $("fShiftHint").textContent = "";
     $("fMitra").value = "";
-    $("fArea").value = "";
-    resetDurasi();
-    $("fKet").value = ""; $("fKetCnt").textContent = `0/${KET_MAX}`;
-    $("fFile").value = ""; renderAttach("fFile");
-    $("fFileHint").hidden = false;
-    $("fFileHint").textContent = FILE_HINT;
-    setCara("reliver");
+    $("fArea").innerHTML = `<option value="">Pilih Mitra dulu</option>`;
     onTipeChange();
 }
 
@@ -409,16 +360,14 @@ async function ensureLookups() {
             cached("shift", "pengganti_daftar_shift"),
             cached("mitra", "pengajuan_daftar_mitra")
         ]);
-        const cur = $("fShift").value, curM = $("fMitra").value, curA = $("fArea").value;
+        const cur = $("fShift").value, curM = $("fMitra").value;
         $("fShift").innerHTML = `<option value="">Pilih Shift Kerja</option>` + shift.map(s => {
             const jam = s.jam_masuk ? ` (${s.jam_masuk} - ${s.jam_pulang})` : "";
             return `<option value="${esc(s.kode)}">${esc(s.nama + jam)}</option>`;
         }).join("");
         $("fMitra").innerHTML = `<option value="">Pilih Mitra</option>` + (mitra.costcenter || []).map(c => `<option value="${esc(c.id)}">${esc(c.nama)}</option>`).join("");
-        $("fArea").innerHTML = `<option value="">Pilih Area</option>` + (mitra.area || []).map(a => `<option value="${esc(a.id)}">${esc(a.nama)}</option>`).join("");
         if (cur) $("fShift").value = cur;
         if (curM) $("fMitra").value = curM;
-        if (curA) $("fArea").value = curA;
     } catch (err) {
         setMsg("Gagal memuat daftar shift / mitra: " + err.message, "danger");
     }
@@ -459,21 +408,9 @@ async function fillForm(d) {
     $("wrapCasual").hidden = d.tipe !== "Casual";
     $("fShiftHint").textContent = "";
     setTap("fAbsen", d.absen_id || "", d.absen_label || "");
-    $("fAbsen").dataset.cc = d.tipe === "Pengganti" && d.costcenter_id ? String(d.costcenter_id) : "";
     setTap("fBertugas", d.bertugas_id || "", d.bertugas_label || "");
-    delete S.combos.fBertugas;
-
-    // reliver = jadwal; reguler dan lembur = lembur
-    setCara(d.cara === "reliver" ? "reliver" : "reguler");
-    if (S.cara === "reguler") {
-        setTap("fObOt", d.ot_before || "00:00", d.ot_before || "00:00");
-        setTap("fObBrk", d.break_before || "00:00", d.break_before || "00:00");
-        setTap("fOaOt", d.ot_after || "00:00", d.ot_after || "00:00");
-        setTap("fOaBrk", d.break_after || "00:00", d.break_after || "00:00");
-        $("fKet").value = d.keterangan || "";
-        $("fKetCnt").textContent = `${$("fKet").value.length}/${KET_MAX}`;
-        viewAttachment(d.attachment);
-    }
+    $("fBertugas").dataset.status = d.reliver ? "Reliver" : "";
+    showBertugasHint(d.reliver ? "Reliver" : "");
 
     await ensureLookups();
     // Shift yang sudah tidak aktif di daftar tetap ditampilkan agar nilai lama tidak hilang
@@ -482,22 +419,13 @@ async function fillForm(d) {
     }
     $("fShift").value = d.kode_shift || "";
     $("fMitra").value = d.tipe === "Casual" && d.costcenter_id ? String(d.costcenter_id) : "";
-    $("fArea").value = d.tipe === "Casual" && d.area_id ? String(d.area_id) : "";
+    if (d.tipe === "Casual" && d.costcenter_id) await loadAreas(d.costcenter_id, d.area_id);
 }
 
 function enterEdit() {
     if (!S.cur || !S.cur.bisa_edit) return;
     S.mode = "edit";
     setMsg("");
-    // Lampiran: tampilan baca diganti kotak unggah; lampiran lama tetap dipakai bila tidak diganti
-    if (S.cara === "reguler") {
-        $("fFile").value = "";
-        renderAttach("fFile");
-        $("fFileHint").hidden = false;
-        $("fFileHint").textContent = S.cur.attachment
-            ? "Lampiran sebelumnya tetap dipakai kecuali Anda memilih file baru."
-            : FILE_HINT;
-    }
     applyMode();
 }
 
@@ -511,7 +439,6 @@ async function backToView() {
 function closeForm() {
     if (S.saving) return;
     closeCombos();
-    releaseAttachUrl();
     closeModal("kpModal");
     S.mode = null; S.cur = null;
     setMsg("");
@@ -580,61 +507,6 @@ async function pickTanggal() {
 }
 
 // ===================================================
-// KELOMPOK 8: PEMILIH DURASI (RODA JAM : MENIT)
-// Fungsi: dua roda (jam : menit) untuk durasi lembur dan istirahat Karyawan Reguler,
-// format hh:mm seperti jam absensi. Hasil lewat Promise (null jika ditutup tanpa Simpan).
-// ===================================================
-const tp = { resolve: null, built: false };
-
-function buildWheels() {
-    if (tp.built) return;
-    tp.built = true;
-    const fill = (el, n) => { el.innerHTML = Array.from({ length: n }, (_, i) => `<div class="kp-wheel-item" data-i="${i}">${pad(i)}</div>`).join(""); };
-    fill($("kpWheelH"), 24);
-    fill($("kpWheelM"), 60);
-    ["kpWheelH", "kpWheelM"].forEach((id) => {
-        const el = $(id);
-        let t = null;
-        el.addEventListener("scroll", () => { clearTimeout(t); t = setTimeout(() => markWheel(el), 90); }, { passive: true });
-        el.addEventListener("click", (e) => {
-            const it = e.target.closest(".kp-wheel-item");
-            if (it) el.scrollTo({ top: Number(it.dataset.i) * ROW_H, behavior: "smooth" });
-        });
-    });
-}
-function wheelIndex(el) {
-    const max = el.querySelectorAll(".kp-wheel-item").length - 1;
-    return Math.max(0, Math.min(max, Math.round(el.scrollTop / ROW_H)));
-}
-function markWheel(el) {
-    const i = wheelIndex(el);
-    el.querySelectorAll(".kp-wheel-item").forEach(x => x.classList.toggle("sel", Number(x.dataset.i) === i));
-}
-function setWheel(el, i) { el.scrollTop = i * ROW_H; markWheel(el); }
-
-function pickTime(value, title) {
-    return new Promise((resolve) => {
-        tp.resolve = resolve;
-        buildWheels();
-        $("kpTimeTitle").textContent = title || "Pilih durasi";
-        openModal("kpTime");
-        const [h, m] = String(value || "00:00").split(":").map(Number);
-        requestAnimationFrame(() => { setWheel($("kpWheelH"), h || 0); setWheel($("kpWheelM"), m || 0); });
-    });
-}
-function finishTime(v) {
-    if (!tp.resolve) return;
-    const r = tp.resolve; tp.resolve = null;
-    closeModal("kpTime");
-    r(v);
-}
-
-async function pickDuration(id, title) {
-    const v = await pickTime(tapValue(id) || "00:00", title);
-    if (v) setTap(id, v, v);
-}
-
-// ===================================================
 // KELOMPOK 9: SHIFT OTOMATIS DARI KARYAWAN ABSEN
 // Fungsi: untuk tipe Pengganti, setelah Karyawan Absen dan Tanggal terisi, Shift Kerja
 // diisi dari shift karyawan absen pada tanggal itu (jadwal aktif, atau pola jadwal) lewat
@@ -671,42 +543,22 @@ async function autofillShift() {
 // Fungsi: diketuk membuka panel berisi kolom cari (NIK atau nama) dan daftar; memilih
 // satu baris menutup panel. Daftar dimuat dari database saat pertama dibuka, semua di
 // departemen yang sama dengan pengguna:
-//   Karyawan Absen                  : PKWT / PKWTT
-//   Karyawan Bertugas - Reliver     : karyawan Reliver
-//   Karyawan Bertugas - Reguler     : karyawan aktif (bukan Reliver) dengan cost center BERBEDA
-//                                     dari karyawan absen (tipe Pengganti) atau Mitra (tipe Casual)
+//   Karyawan Absen   : PKWT / PKWTT di departemen yang sama dengan pengguna
+//   Karyawan Bertugas: SEMUA karyawan aktif PKWT / PKWTT / Reliver (tanpa filter departemen
+//                      dan cost center). Status ditampilkan di belakang nama.
 // ===================================================
-// Cost center acuan untuk filter Reguler
-function refCc() {
-    if ($("fTipe").value === "Pengganti") {
-        const v = $("fAbsen").dataset.cc;
-        return v ? Number(v) : null;
-    }
-    const m = $("fMitra").value;
-    return m ? Number(m) : null;
-}
-
-// Menentukan permintaan daftar; null = belum bisa (butuh pilihan lain dulu)
 function comboRequest(id) {
     if (id === "fAbsen") return { key: "kar_absen", args: { p_jenis: "absen" } };
-    if (S.cara === "reliver") return { key: "kar_reliver", args: { p_jenis: "reliver" } };
-    const cc = refCc();
-    if (!cc) return null;
-    return { key: "kar_reguler_" + cc, args: { p_jenis: "reguler", p_cc: cc } };
+    return { key: "kar_bertugas", args: { p_jenis: "bertugas" } };
 }
 
 async function ensureCombo(id) {
     const req = comboRequest(id);
-    if (!req) {
-        S.combos[id] = { items: [], loading: false, need: $("fTipe").value === "Pengganti" ? "Pilih Karyawan Absen terlebih dahulu." : "Pilih Mitra terlebih dahulu." };
-        renderComboList(id);
-        return;
-    }
     S.combos[id] = { items: [], loading: true };
     renderComboList(id);
     try {
         const list = await cached(req.key, "pengganti_daftar_karyawan", req.args);
-        S.combos[id] = { items: list.map(k => ({ value: k.id, text: `${k.nik} - ${k.nama}`, cc: k.cc })), loading: false };
+        S.combos[id] = { items: list.map(k => ({ value: k.id, text: `${k.nik} - ${k.nama}`, status: k.status })), loading: false };
     } catch (err) {
         S.combos[id] = { items: [], loading: false };
         setMsg("Gagal memuat daftar karyawan: " + err.message, "danger");
@@ -744,95 +596,18 @@ function pickComboItem(el) {
     const it = S.combos[id] && S.combos[id].items.find(x => x.value === el.dataset.v);
     if (it) {
         setTap(id, it.value, it.text);
-        if (id === "fAbsen") {
-            $("fAbsen").dataset.cc = it.cc ? String(it.cc) : "";
-            if (S.cara === "reguler") resetBertugas();     // cost center acuan berubah
-            autofillShift();
-        }
+        if (id === "fAbsen") autofillShift();
+        if (id === "fBertugas") { $("fBertugas").dataset.status = it.status || ""; showBertugasHint(it.status || ""); }
     }
     closeCombos();
-}
-
-// ===================================================
-// KELOMPOK 11: LAMPIRAN (Karyawan Reguler)
-// Fungsi: foto maksimal 10 MB, dikecilkan di HP (sisi terpanjang 1600 px, JPEG) sebelum
-// diunggah ke bucket "hrd". Jalur: {id_pengguna}/pengajuan/pengganti/{waktu}_{acak}.jpg
-// Satu file per data. Di mode detail, lampiran dibuka lewat signed URL.
-// ===================================================
-let attachUrl = null;
-function releaseAttachUrl() { if (attachUrl) { URL.revokeObjectURL(attachUrl); attachUrl = null; } }
-
-function renderAttach(id) {
-    const box = $(id + "Box");
-    releaseAttachUrl();
-    const f = $(id).files[0];
-    const hidden = $("kpBtnSimpan").hidden ? " hidden" : "";
-    if (!f) {
-        box.innerHTML = `<button type="button" class="kp-attach-add" data-attach-add="${id}" aria-label="Tambah file"${hidden}><i class="fa-solid fa-plus"></i></button>`;
-        return;
-    }
-    attachUrl = URL.createObjectURL(f);
-    box.innerHTML = `<div class="kp-attach-item"><img src="${attachUrl}" alt="Lampiran"><button type="button" class="kp-attach-del" data-attach-del="${id}" aria-label="Hapus file"><i class="fa-solid fa-xmark"></i></button></div>`;
-}
-
-// Mode detail: tampilkan lampiran yang tersimpan (atau keterangan bila kosong)
-async function viewAttachment(path) {
-    const box = $("fFileBox");
-    $("fFileHint").hidden = true;
-    if (!path) { box.innerHTML = '<div class="kp-hint">Tidak ada lampiran.</div>'; return; }
-    box.innerHTML = '<div class="kp-hint">Memuat lampiran...</div>';
-    try {
-        const { data, error } = await supabaseClient.storage.from(BUCKET).createSignedUrl(path, 3600);
-        if (error || !data || !data.signedUrl) throw (error || new Error("alamat lampiran tidak tersedia"));
-        const url = data.signedUrl;
-        box.innerHTML = /\.pdf$/i.test(path)
-            ? `<a class="kp-file-link" href="${esc(url)}" target="_blank" rel="noopener"><i class="fa-regular fa-file-pdf"></i> Buka lampiran (PDF)</a>`
-            : `<a href="${esc(url)}" target="_blank" rel="noopener"><img class="kp-attach-img" src="${esc(url)}" alt="Lampiran"></a>`;
-    } catch (err) {
-        box.innerHTML = `<div class="kp-hint">Lampiran gagal dimuat: ${esc(err && err.message ? err.message : err)}</div>`;
-    }
-}
-
-async function compressImage(file) {
-    let src;
-    try { src = await createImageBitmap(file, { imageOrientation: "from-image" }); }
-    catch (err) {
-        src = await new Promise((resolve, reject) => {
-            const img = new Image();
-            const url = URL.createObjectURL(file);
-            img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
-            img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Gambar tidak terbaca.")); };
-            img.src = url;
-        });
-    }
-    const w0 = src.width || src.naturalWidth, h0 = src.height || src.naturalHeight;
-    const scale = Math.min(1, IMG_MAX_SIDE / Math.max(w0, h0));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.round(w0 * scale);
-    canvas.height = Math.round(h0 * scale);
-    canvas.getContext("2d").drawImage(src, 0, 0, canvas.width, canvas.height);
-    if (src.close) src.close();
-    const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", IMG_QUALITY));
-    if (!blob) throw new Error("Foto gagal diproses.");
-    return blob;
-}
-
-async function uploadFile(file) {
-    if (file.size > MAX_FILE_BYTES) throw new Error(`File terlalu besar (maksimal ${MAX_FILE_BYTES / 1024 / 1024} MB).`);
-    if (!/^image\//i.test(file.type)) throw new Error("File harus berupa foto.");
-    const blob = await compressImage(file);
-    const path = `${S.ctx.employee_id}/pengajuan/pengganti/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.jpg`;
-    const { error } = await supabaseClient.storage.from(BUCKET).upload(path, blob, { contentType: "image/jpeg", upsert: false });
-    if (error) throw new Error("File gagal diunggah: " + error.message);
-    return path;
 }
 
 // ===================================================
 // KELOMPOK 12: VALIDASI & SIMPAN
 // Fungsi: memeriksa isian di layar lalu memanggil hrd.pengganti_simpan (satu transaksi).
 // Di belakang layar (diisi database): supervisor_id, departemen / cost center / area,
-// is_active, source "delegasi", status "approved", petugas_id, FK karyawan_pengganti_id,
-// dan penonaktifan data lama. Pesan error dari database ditampilkan apa adanya.
+// is_active, tanggal, data penempatan karyawan bertugas, jadwal (khusus Reliver: source
+// "delegasi", status "approved"), dan penonaktifan data lama. Pesan error dari database ditampilkan apa adanya.
 // ===================================================
 function collect() {
     const tipe = $("fTipe").value;
@@ -849,22 +624,10 @@ function collect() {
     if (!shift) errs.push("Pilih Shift Kerja.");
     if (!bertugas) errs.push("Pilih Karyawan Bertugas.");
 
-    const payload = { tipe, cara: S.cara, tanggal: tgl, kode_shift: shift, bertugas_id: bertugas };
+    const payload = { tipe, tanggal: tgl, kode_shift: shift, bertugas_id: bertugas };
     if (tipe === "Pengganti") payload.absen_id = tapValue("fAbsen");
     else { payload.costcenter_id = Number($("fMitra").value); payload.area_id = Number($("fArea").value); }
 
-    if (S.cara === "reguler") {
-        const ob = tapValue("fObOt") || "00:00", bb = tapValue("fObBrk") || "00:00";
-        const oa = tapValue("fOaOt") || "00:00", ba = tapValue("fOaBrk") || "00:00";
-        if (toMenit(ob) === 0 && toMenit(oa) === 0) errs.push("Isi durasi lembur sebelum atau setelah shift.");
-        if (toMenit(ob) > OT_MAX_MENIT || toMenit(oa) > OT_MAX_MENIT) errs.push(`Durasi lembur maksimal ${OT_MAX_MENIT / 60} jam.`);
-        if (toMenit(bb) > BREAK_MAX_MENIT || toMenit(ba) > BREAK_MAX_MENIT) errs.push(`Durasi istirahat maksimal ${BREAK_MAX_MENIT / 60} jam.`);
-        if (toMenit(ob) === 0 && toMenit(bb) > 0) errs.push("Istirahat sebelum shift tidak boleh diisi tanpa durasi lembur.");
-        if (toMenit(oa) === 0 && toMenit(ba) > 0) errs.push("Istirahat setelah shift tidak boleh diisi tanpa durasi lembur.");
-        if (toMenit(bb) >= toMenit(ob) && toMenit(bb) > 0) errs.push("Istirahat sebelum shift harus lebih kecil dari durasi lembur.");
-        if (toMenit(ba) >= toMenit(oa) && toMenit(ba) > 0) errs.push("Istirahat setelah shift harus lebih kecil dari durasi lembur.");
-        Object.assign(payload, { ot_before: ob, break_before: bb, ot_after: oa, break_after: ba, keterangan: $("fKet").value.trim() });
-    }
     if (errs.length) throw new Error(`Belum bisa disimpan. Perbaiki dulu:\n${errs.join("\n")}`);
     if (S.mode === "edit" && S.cur) payload.id = S.cur.id;
     return payload;
@@ -881,15 +644,7 @@ async function save() {
     const edited = S.mode === "edit";
     S.saving = true;
     setBusy(btn, true, "Menyimpan...");
-    let path = null;
     try {
-        const file = S.cara === "reguler" ? $("fFile").files[0] : null;
-        if (file) {
-            setBusy(btn, true, "Mengunggah...");
-            path = await uploadFile(file);
-            payload.attachment = path;                       // kosong = lampiran lama tetap dipakai
-        }
-        setBusy(btn, true, "Menyimpan...");
         const { error } = await hrd().rpc("pengganti_simpan", { p: payload });
         if (error) throw error;
         S.saving = false;
@@ -898,7 +653,6 @@ async function save() {
         loadList(true);
     } catch (err) {
         console.error("Gagal menyimpan:", err);
-        if (path) supabaseClient.storage.from(BUCKET).remove([path]).catch(() => {});   // bersihkan file yatim
         setMsg(`Tidak ada data yang tersimpan.\n${err.message}`, "danger");
     } finally {
         S.saving = false;

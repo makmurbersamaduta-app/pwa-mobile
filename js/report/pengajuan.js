@@ -36,7 +36,6 @@ const JENIS = {
     lembur:  { label: "Lembur",          icon: "fa-regular fa-clock" }
 };
 const KET_WAJIB_CUTI = /sakit/i;
-const OT_TIPE = ["Pengganti", "Casual", "Overtime"];   // pilihan Jenis Lembur (default Pengganti)
 
 // ===================================================
 // KELOMPOK 2: STATE (DATA SEMENTARA DI MEMORI)
@@ -1137,16 +1136,12 @@ function collectShift() {
 }
 
 // ===================================================
-// KELOMPOK 13: FORM LEMBUR -> hrd.lembur_assignments (+ karyawan_pengganti)
+// KELOMPOK 13: FORM LEMBUR -> hrd.lembur_assignments
 // Sub header "Jadwal Lembur": Tanggal, Shift (hanya tampil), kotak Lembur
 // Sebelum Shift dan Lembur Setelah Shift (durasi lembur + durasi istirahat,
 // diisi dengan roda jam format hh:mm seperti jam absensi).
-// Sub header "Informasi Tambahan": Jenis Lembur (default Pengganti):
-//   Pengganti -> Menggantikan (satu dropdown dengan kolom cari; NIK + nama,
-//                satu departemen dan cost center dengan pengguna)
-//   Casual    -> Mitra (cost center) dan Area, hanya yang satu cabang dengan pengguna
-//   Overtime  -> tidak ada isian tambahan
-// lalu Keterangan (tidak wajib) dan Lampiran foto (opsional).
+// Sub header "Informasi Tambahan": Keterangan (tidak wajib) dan Lampiran foto (opsional).
+// Lembur hanya satu jenis (Overtime): tidak ada pilihan jenis, Menggantikan, Mitra, atau Area.
 // ===================================================
 const OT_FIELDS = [
     { id: "fObOt",  title: "Durasi lembur sebelum shift" },
@@ -1179,16 +1174,10 @@ function renderLembur() {
         ${otBoxHtml("Lembur Setelah Shift", "fOa")}
 
         <div class="pg-subhead">Informasi Tambahan</div>
-        <div class="pg-field">
-            <label class="pg-label" for="fTipe">Jenis Lembur <span class="pg-req">*</span></label>
-            <select class="pg-input" id="fTipe">${OT_TIPE.map(t => `<option value="${t}">${t}</option>`).join("")}</select>
-        </div>
-        <div id="fTipeExtra"></div>
         ${ketFieldHtml("fKet", "Keterangan", "lembur")}
         ${fileFieldHtml({ id: "fFile", label: "Lampiran", wajib: false, accept: "image/*", hint: "Foto, maksimal 10 MB. Foto dikecilkan otomatis sebelum diunggah." })}`;
 
     const ed = S.edit && S.edit.data;
-    $("fTipe").value = ed ? ed.type_ot : "Pengganti";          // default Pengganti
     const tgl = ed ? ed.tanggal : S.ctx.hari_ini;
     setTap("fTgl", tgl, fmtTglLengkap(tgl));
     S.taps.fTgl = async () => {
@@ -1205,13 +1194,10 @@ function renderLembur() {
             if (v) setTap(f.id, v, v);
         };
     });
-    $("fTipe").addEventListener("change", renderTipeExtra);
-    renderTipeExtra();
     if (ed) {
         $("fKet").value = ed.keterangan || "";
         $("fKetCnt").textContent = `${$("fKet").value.length}/${KET_MAX}`;
         noteAttach("fFile", ed.attachment);
-        if (ed.type_ot === "Pengganti" && ed.karyawan_absen_id) setTap("fMenggantikan", ed.karyawan_absen_id, ed.karyawan_absen_label || "");
     }
     loadLemburInfo();
 }
@@ -1229,61 +1215,13 @@ async function loadLemburInfo() {
         $("fShift").value = shiftText(info.shift);
         const notes = [];
         if (info.menunggu_lembur && !S.edit) notes.push("Sudah ada pengajuan lembur tanggal ini yang menunggu persetujuan.");
-        if (!info.shift) notes.push("Tidak ada jadwal shift pada tanggal ini. Lembur Pengganti dan Casual membutuhkan jadwal shift.");
-        else if (info.shift.jenis && info.shift.jenis !== "kerja") notes.push("Tanggal ini hari libur. Jam lembur hanya ikut terbaca di kartu absen pada tanggal dengan shift kerja.");
+        if (info.shift && info.shift.jenis && info.shift.jenis !== "kerja") notes.push("Tanggal ini hari libur. Jam lembur hanya ikut terbaca di kartu absen pada tanggal dengan shift kerja.");
         $("fLemburHint").textContent = notes.join(" ");
     } catch (err) {
         if (my !== S.infoReq || S.jenis !== "lembur") return;
         S.info = null;
         $("fShift").value = "-";
         setMsg("Gagal memuat data tanggal ini: " + err.message, "danger");
-    }
-}
-
-// Isian tambahan yang berubah sesuai Jenis Lembur
-function renderTipeExtra() {
-    const tipe = $("fTipe").value;
-    const box = $("fTipeExtra");
-    closeCombos();
-    if (tipe === "Pengganti") {
-        box.innerHTML = comboHtml("fMenggantikan", "Menggantikan", "Pilih karyawan", true,
-            "Hanya karyawan dengan departemen dan cost center yang sama dengan Anda.");
-        S.combos.fMenggantikan = { items: [], loading: true };
-        S.taps.fMenggantikan = () => toggleCombo("fMenggantikan");
-        cached("karyawan", "pengajuan_daftar_karyawan").then((list) => {
-            S.combos.fMenggantikan = { items: list.map(k => ({ value: k.id, text: `${k.nik} - ${k.nama}` })), loading: false };
-            if ($("fMenggantikan")) renderComboList("fMenggantikan");
-        }).catch((err) => {
-            S.combos.fMenggantikan = { items: [], loading: false };
-            setMsg("Gagal memuat daftar karyawan: " + err.message, "danger");
-        });
-    } else if (tipe === "Casual") {
-        box.innerHTML = `
-            <div class="pg-two">
-                <div class="pg-field">
-                    <label class="pg-label" for="fMitra">Mitra <span class="pg-req">*</span></label>
-                    <select class="pg-input" id="fMitra"><option value="">Memuat...</option></select>
-                </div>
-                <div class="pg-field">
-                    <label class="pg-label" for="fArea">Area <span class="pg-req">*</span></label>
-                    <select class="pg-input" id="fArea"><option value="">Memuat...</option></select>
-                </div>
-            </div>`;
-        cached("mitra", "pengajuan_daftar_mitra").then((d) => {
-            if (S.jenis !== "lembur" || $("fTipe").value !== "Casual") return;
-            $("fMitra").innerHTML = `<option value="">Pilih Mitra</option>` + (d.costcenter || []).map(c => `<option value="${esc(c.id)}">${esc(c.nama)}</option>`).join("");
-            $("fArea").innerHTML = `<option value="">Pilih Area</option>` + (d.area || []).map(a => `<option value="${esc(a.id)}">${esc(a.nama)}</option>`).join("");
-            const ed = S.edit && S.edit.data;
-            if (ed && ed.type_ot === "Casual") {
-                $("fMitra").value = String(ed.absen_costcenter_id || "");
-                $("fArea").value = String(ed.absen_area_id || "");
-            }
-        }).catch((err) => {
-            if ($("fMitra")) { $("fMitra").innerHTML = `<option value="">Gagal memuat</option>`; $("fArea").innerHTML = `<option value="">Gagal memuat</option>`; }
-            setMsg("Gagal memuat daftar Mitra/Area: " + err.message, "danger");
-        });
-    } else {
-        box.innerHTML = "";                                    // Overtime: tanpa isian tambahan
     }
 }
 
@@ -1301,24 +1239,7 @@ function collectLembur() {
     if (toMenit(bb) >= toMenit(ob) && toMenit(bb) > 0) throw new Error("Istirahat sebelum shift harus lebih kecil dari durasi lembur.");
     if (toMenit(ba) >= toMenit(oa) && toMenit(ba) > 0) throw new Error("Istirahat setelah shift harus lebih kecil dari durasi lembur.");
 
-    const tipe = $("fTipe").value;
-    const payload = { tanggal: tgl, type_ot: tipe, ot_before: ob, break_before: bb, ot_after: oa, break_after: ba };
-
-    if (tipe === "Pengganti") {
-        const id = $("fMenggantikan") ? tapValue("fMenggantikan") : "";
-        if (!id) throw new Error("Pilih karyawan yang digantikan.");
-        payload.karyawan_absen_id = id;
-    } else if (tipe === "Casual") {
-        const mitra = $("fMitra") ? $("fMitra").value : "";
-        const area = $("fArea") ? $("fArea").value : "";
-        if (!mitra) throw new Error("Pilih Mitra.");
-        if (!area) throw new Error("Pilih Area.");
-        payload.absen_costcenter_id = Number(mitra);
-        payload.absen_area_id = Number(area);
-    }
-    if (tipe !== "Overtime" && S.info && !(S.info.shift && S.info.shift.kode_shift)) {
-        throw new Error(`Lembur ${tipe} membutuhkan jadwal shift pada tanggal ini.`);
-    }
+    const payload = { tanggal: tgl, ot_before: ob, break_before: bb, ot_after: oa, break_after: ba };
 
     payload.keterangan = getKet("fKet", "lembur", "Keterangan");
     return { rpc: "ajukan_lembur", file: $("fFile").files[0] || null, allowPdf: false, fileKey: "attachment", payload };
