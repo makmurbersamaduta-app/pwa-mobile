@@ -35,6 +35,28 @@ document.addEventListener("DOMContentLoaded", async () => {
 });
 
 // ===================================================
+// ID KARYAWAN (hrd.employees.id) MILIK USER YANG LOGIN
+// Dipakai KARU untuk memfilter memo timnya (kolom memos.karu_id).
+// Urutan: kalau sesi sudah membawa id karyawan -> pakai itu; kalau tidak -> cari dari username (= nik_karyawan).
+// ===================================================
+async function getMyEmployeeId() {
+  if (currentActiveUser.employeeId) return currentActiveUser.employeeId;
+  if (currentActiveUser.employee_id) return currentActiveUser.employee_id;
+
+  const nik = String(currentActiveUser.username || "").replace(/[\\%_]/g, "\\$&");
+  const { data, error } = await window.supabaseClient
+    .schema("hrd")
+    .from("employees")
+    .select("id")
+    .ilike("nik_karyawan", nik)
+    .limit(1)
+    .maybeSingle();
+
+  if (error) console.error("[Memo] Gagal mencari id karyawan:", error);
+  return data?.id || null;
+}
+
+// ===================================================
 // AMBIL DAFTAR MEMO STATUS = PENDING, SESUAI FILTER ROLE
 // ===================================================
 async function loadMemoList() {
@@ -43,13 +65,19 @@ async function loadMemoList() {
   let query = window.supabaseClient
     .schema("stg_public")
     .from("memos")
-    .select("id, kode_memo, no_absen, tanggal, jam_kerja, shift_kerja, jenis_memo, jenis_pekerjaan, note_kerja, nip_karu, status")
+    .select("id, kode_memo, employee_id, tanggal, jam_kerja, shift_kerja, jenis_memo, jenis_pekerjaan, note_kerja, karu_id, status")
     .ilike("status", "pending")
     .order("tanggal", { ascending: false });
 
   // Role 3 (KARU STG) hanya lihat memo milik timnya sendiri
   if (currentActiveUser.roleId === ROLE_KARU_STG) {
-    query = query.eq("nip_karu", currentActiveUser.username);
+    const myEmployeeId = await getMyEmployeeId();
+    if (!myEmployeeId) {
+      // PENTING: jangan lanjut tanpa filter, nanti KARU melihat memo semua tim
+      listContainer.innerHTML = `<div class="empty-state">Data karyawan Anda tidak ditemukan. Hubungi Administrator.</div>`;
+      return;
+    }
+    query = query.eq("karu_id", myEmployeeId);
   }
   // Role di ROLES_LIHAT_SEMUA tidak difilter -- lihat semua data pending
 
@@ -67,20 +95,20 @@ async function loadMemoList() {
   }
 
   // Ambil nama karyawan untuk ditampilkan di list (supaya tidak query per-baris saat render)
-  const noAbsenList = [...new Set(memos.map(m => m.no_absen))];
+  const employeeIdList = [...new Set(memos.map(m => m.employee_id).filter(Boolean))];
   const { data: employees } = await window.supabaseClient
     .schema("hrd")
     .from("employees")
-    .select("nik_karyawan, nama")
-    .in("nik_karyawan", noAbsenList);
+    .select("id, nama")
+    .in("id", employeeIdList);
 
   const namaMap = {};
-  (employees || []).forEach(e => { namaMap[e.nik_karyawan] = e.nama; });
+  (employees || []).forEach(e => { namaMap[e.id] = e.nama; });
 
     listContainer.innerHTML = memos.map(memo => `
     <div class="memo-card" data-memo-id="${memo.id}">
       <div class="memo-card-top">
-        <span class="memo-nama">${namaMap[memo.no_absen] || memo.no_absen}</span>
+        <span class="memo-nama">${namaMap[memo.employee_id] || "-"}</span>
         <span class="memo-tanggal">${formatTanggalPendek(memo.tanggal)}</span>
       </div>
       <div class="memo-sub">${memo.jenis_memo || '-'} • ${memo.shift_kerja || '-'}</div>
@@ -107,8 +135,8 @@ async function openMemoModal(memoId) {
   const { data: empData } = await window.supabaseClient
     .schema("hrd")
     .from("employees")
-    .select("id, nama")
-    .eq("nik_karyawan", memo.no_absen)
+    .select("id, nama, nik_karyawan")
+    .eq("id", memo.employee_id)
     .maybeSingle();
 
   // Bagian -- lewat employee_assignments (bagian_id) -> tabel referensi nama bagian
@@ -120,6 +148,8 @@ async function openMemoModal(memoId) {
       .select("bagian_id")
       .eq("employee_id", empData.id)
       .eq("is_active", true)
+      .order("start_date", { ascending: false })
+      .limit(1)
       .maybeSingle();
 
     if (assignData?.bagian_id) {
@@ -134,7 +164,7 @@ async function openMemoModal(memoId) {
 
   // Isi form
   document.getElementById("memoJenisMemo").value = memo.jenis_memo || "";
-  document.getElementById("memoNoAbsen").value = memo.no_absen || "-";
+  document.getElementById("memoNoAbsen").value = empData?.nik_karyawan || "-";
   document.getElementById("memoNamaKaryawan").value = empData?.nama || "-";
   document.getElementById("memoBagian").value = bagianName;
   document.getElementById("memoTanggal").value = memo.tanggal || "-";
@@ -235,14 +265,20 @@ async function handleSetujuiMemo() {
   btnSetujui.disabled = true;
 
   try {
-    const { error } = await window.supabaseClient
+    const { data, error } = await window.supabaseClient
       .schema("stg_public")
       .from("memos")
       .update(payload)
       .eq("id", selectedMemo.id)
-      .eq("status", "pending"); // jaga-jaga: cegah approve ganda kalau sudah diproses orang lain
+      .eq("status", "pending") // jaga-jaga: cegah approve ganda kalau sudah diproses orang lain
+      .select("id");
 
     if (error) throw new Error(error.message);
+
+    // Tidak ada baris yang berubah = sudah diproses orang lain / ditolak RLS
+    if (!data || data.length === 0) {
+      throw new Error("Memo sudah diproses atau Anda tidak berhak mengubahnya.");
+    }
 
     alert("✅ Memo berhasil disetujui.");
     closeMemoModal();
